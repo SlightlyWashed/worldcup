@@ -70,6 +70,21 @@ button{font-family:inherit;cursor:pointer}
 ::-webkit-scrollbar-thumb{background:var(--line)}
 ::-webkit-scrollbar-thumb:hover{background:var(--gold)}
 
+/* ── tv rotation ────────────────────────────────────────── */
+main section{display:none}
+main section.active{display:block;animation:secIn .35s ease}
+@keyframes secIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+#rotateBar{display:flex;align-items:center;justify-content:center;gap:10px;padding:0 0 18px;flex-wrap:wrap}
+.rot-btn{background:none;border:1px solid var(--line);color:var(--muted);padding:6px 14px;
+  font-family:'Bebas Neue';font-size:14px;letter-spacing:.12em;position:relative;overflow:hidden}
+.rot-btn:hover{border-color:var(--gold);color:var(--gold)}
+.rot-btn.on{border-color:var(--gold);color:var(--gold2)}
+.rot-btn.locked{opacity:.4;cursor:not-allowed}
+.rot-btn .fill{position:absolute;left:0;bottom:0;height:2px;background:var(--gold2);width:0%}
+.rot-btn.on .fill{animation:rotFill var(--rotms,15s) linear forwards}
+@keyframes rotFill{from{width:0}to{width:100%}}
+.rot-paused .rot-btn.on .fill{animation-play-state:paused}
+
 /* ── header ─────────────────────────────────────────────── */
 header{position:sticky;top:0;z-index:50;background:var(--bg);border-bottom:1px solid var(--line);
   display:flex;align-items:center;gap:20px;padding:10px 24px}
@@ -299,6 +314,8 @@ input:focus{outline:2px solid var(--gold);outline-offset:-1px}
 <div id="staleBanner"></div>
 
 <main>
+  <div id="rotateBar"></div>
+
   <!-- TODAY -->
   <section id="secToday">
     <div class="sec-head"><h2>Today's Matches</h2><span class="note" id="todayDate"></span></div>
@@ -371,6 +388,10 @@ input:focus{outline:2px solid var(--gold);outline-offset:-1px}
 const CONFIG = {
   API_BASE: 'https://api.football-data.org/v4',
   CORS_PROXY: '',                 // e.g. 'https://corsproxy.io/?url=' if your host needs it
+  PUBLIC_URL: '',                 // set to your hosted URL (e.g. 'https://wc.myapp.railway.app/')
+                                  // — required for the QR code if opening this file locally
+  ROTATE_EVERY: 15_000,           // TV mode: seconds between section switches
+  KNOCKOUT_UNLOCK: '2026-06-28T00:00:00Z',  // Round of 32 kickoff day
   COMPETITION: 'WC',
   POLL_LIVE: 30_000,              // live matches
   POLL_TODAY: 300_000,            // today + standings
@@ -548,7 +569,9 @@ async function pullStandings(){
   }catch(e){ markStale(e); }
 }
 async function pullLive(){
-  if(!state.matches.some(isLive)) return;       // only burn calls when something is on
+  // poll if a match is live OR should be underway (kicked off < 3h ago, not finished)
+  const watch = m => isLive(m) || (kicked(m) && !isDone(m) && (Date.now() - new Date(m.utcDate)) < 3*3600e3);
+  if(!state.matches.some(watch)) return;
   await pullMatches();
 }
 
@@ -558,6 +581,7 @@ const kicked = m => new Date(m.utcDate) <= new Date();
 
 function refreshAll(){
   settleScores(); renderToday(); renderGroups(); renderBracket(); renderLeaderboard(); renderLiveBadge(); renderStatus();
+  if(typeof renderRotateBar === 'function') renderRotateBar();
   if($('#predictView').classList.contains('open')) renderPredict();
 }
 
@@ -1001,10 +1025,72 @@ async function pullSync(){
 }
 
 /* ═════════════ QR ═════════════ */
+function shareURL(){
+  if(CONFIG.PUBLIC_URL) return CONFIG.PUBLIC_URL.replace(/[?#].*$/,'').replace(/\/?$/,'') + '?mode=predict';
+  // file:// pages have origin "null" — a QR of that can never open on a phone
+  if(location.protocol==='file:' || !location.origin || location.origin==='null') return null;
+  return location.origin + location.pathname + '?mode=predict';
+}
 function initQR(){
-  const url = location.origin + location.pathname + '?mode=predict';
+  const url = shareURL();
+  if(!url){
+    $('#qrBox').innerHTML = '<span style="color:#000;font-size:9px;line-height:1.25;display:block;padding:3px;text-align:left">QR needs a hosted URL.<br>Host this file (Netlify, GitHub Pages, Railway) or set CONFIG.PUBLIC_URL at the top of the script.</span>';
+    $('#qrDock').querySelector('.lbl').textContent = 'Tap to Predict';
+    return;
+  }
   try{ new QRCode($('#qrBox'), {text:url, width:92, height:92, colorDark:'#0A0A0A', colorLight:'#FFFFFF'}); }
   catch(e){ $('#qrBox').innerHTML = '<span style="color:#000;font-size:10px">QR unavailable</span>'; }
+}
+
+/* ═════════════ TV ROTATION ═════════════
+   Wallboard mode: one section at a time, auto-advancing every 15s.
+   Knockout Roadmap stays locked until the Round of 32 begins. */
+const ROTATION = [
+  {id:'secToday',       label:"TODAY'S MATCHES"},
+  {id:'secGroups',      label:'GROUP STAGE'},
+  {id:'secLeaderboard', label:'LEADERBOARD'},
+  {id:'secBracket',     label:'KNOCKOUT', locked: () => !bracketUnlocked()}
+];
+let rotIdx = 0, rotPausedUntil = 0;
+
+function bracketUnlocked(){
+  if(Date.now() >= new Date(CONFIG.KNOCKOUT_UNLOCK).getTime()) return true;
+  return state.matches.some(m => m.stage==='LAST_32' && (isLive(m) || isDone(m) || m.homeTeam?.name));
+}
+function activeRotation(){ return ROTATION.filter(r => !(r.locked && r.locked())); }
+
+function showSection(id, manual=false){
+  ROTATION.forEach(r => { const s = document.getElementById(r.id); if(s) s.classList.toggle('active', r.id===id); });
+  const list = activeRotation();
+  rotIdx = Math.max(0, list.findIndex(r => r.id===id));
+  if(manual) rotPausedUntil = Date.now() + 60_000;     // manual pick pauses auto for 60s
+  renderRotateBar();
+}
+function renderRotateBar(){
+  const bar = $('#rotateBar');
+  bar.innerHTML = '';
+  bar.style.setProperty('--rotms', (CONFIG.ROTATE_EVERY/1000)+'s');
+  const current = activeRotation()[rotIdx]?.id;
+  ROTATION.forEach(r => {
+    const locked = r.locked && r.locked();
+    const b = document.createElement('button');
+    b.className = 'rot-btn' + (r.id===current ? ' on':'') + (locked ? ' locked':'');
+    b.innerHTML = (locked ? '🔒 ' : '') + r.label + '<span class="fill"></span>';
+    b.title = locked ? 'Unlocks when the Round of 32 begins (Jun 28)' : r.label;
+    b.onclick = () => { if(!locked) showSection(r.id, true); };
+    bar.appendChild(b);
+  });
+  bar.classList.toggle('rot-paused', Date.now() < rotPausedUntil);
+}
+function rotationBlocked(){
+  return $('#modalBg').classList.contains('open') || $('#predictView').classList.contains('open')
+      || Date.now() < rotPausedUntil;
+}
+function rotateTick(){
+  if(rotationBlocked()){ renderRotateBar(); return; }
+  const list = activeRotation();
+  rotIdx = (rotIdx + 1) % list.length;
+  showSection(list[rotIdx].id);
 }
 
 /* ═════════════ KEY GATE & BOOT ═════════════ */
@@ -1021,8 +1107,11 @@ window.addEventListener('online', renderStatus);
 window.addEventListener('offline', renderStatus);
 
 let timers = [];
+let rotTimer = null;
 function boot(live){
   refreshAll(); initQR();
+  showSection('secToday');
+  if(!rotTimer) rotTimer = setInterval(rotateTick, CONFIG.ROTATE_EVERY);
   if(new URLSearchParams(location.search).get('mode')==='predict') openPredict();
   if(live && state.apiKey){
     pullStandings().then(refreshAll);
